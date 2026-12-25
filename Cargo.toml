@@ -1,0 +1,27 @@
+[package]
+name = "depot-format"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/entropiee12/depot-format"
+description = "Shared package-format library for the Depot ecosystem."
+
+[dependencies]
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+toml = "0.8"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

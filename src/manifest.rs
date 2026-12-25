@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Manifest (`depot.toml`) model and strict validation.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+
+use crate::archive::validate_and_normalize_path;
+use crate::error::{Error, Result};
+
+/// Current supported `depot.toml` schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Supported target CPU architectures for Depot packages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Architecture {
+    #[serde(rename = "arm64", alias = "aarch64")]
+    Arm64,
+    #[serde(rename = "x86_64")]
+    X86_64,
+}
+
+impl Architecture {
+    /// Canonical string representation used in `depot.toml` and indexes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64",
+            Self::X86_64 => "x86_64",
+        }
+    }
+}
+
+impl fmt::Display for Architecture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Top-level `depot.toml` package manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Schema version (must equal [`SCHEMA_VERSION`]).
+    pub schema: u32,
+    /// Core package identity and metadata.
+    pub package: Package,
+    /// Target platform and ABI compatibility metadata.
+    #[serde(default)]
+    pub compatibility: Compatibility,
+    /// Runtime dependencies (required and optional).
+    #[serde(default)]
+    pub dependencies: Vec<Dependency>,
+    /// Package-defined configuration files and preservation policy.
+    #[serde(default)]
+    pub config_files: Vec<ConfigFile>,
+    /// Reserved lifecycle hooks table. Non-empty hook declarations are rejected
+    /// because lifecycle hooks are deferred in schema v1.
+    #[serde(default)]
+    pub hooks: Option<Hooks>,
+}
+
+/// Core package identity and descriptive metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    /// Reverse-DNS package identifier (lowercase ASCII, digits, `.`, `-`, `_`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Strict `SemVer` version string.
+    pub version: String,
+    /// Short description of the package.
+    pub description: String,
+    /// SPDX license expression.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Single primary category for browsing.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Additional searchable tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional project homepage URL.
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// Optional list of authors or maintainers.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// Optional ABI identifier provided by this package (e.g., for shared libraries).
+    #[serde(default)]
+    pub abi: Option<String>,
+}
+
+/// Platform compatibility constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compatibility {
+    /// Minimum Android API level.
+    #[serde(default)]
+    pub android_min: Option<u32>,
+    /// Supported CPU architectures (`arm64`, `x86_64`).
+    #[serde(default)]
+    pub architectures: Vec<Architecture>,
+    /// Whether the package requires elevated privileges.
+    #[serde(default)]
+    pub root_required: bool,
+    /// Optional ABI compatibility constraint required at runtime.
+    #[serde(default)]
+    pub abi_version: Option<String>,
+}
+
+/// A declared package dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dependency {
+    /// Reverse-DNS ID of the required or optional package.
+    pub id: String,
+    /// Optional `SemVer` version requirement (e.g., `">=1.0.0, <2.0.0"` or `"^1.2"`).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Whether this dependency is optional (nonessential). Defaults to `false`.
+    #[serde(default)]
+    pub optional: bool,
+    /// Optional ABI compatibility constraint for this dependency.
+    #[serde(default)]
+    pub abi: Option<String>,
+    /// Optional explanation shown to users (typically for optional dependencies).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A package-defined configuration file entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFile {
+    /// Relative normalized path to the configuration file within the package.
+    pub path: String,
+    /// Whether to preserve user modifications across upgrades. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub preserve: bool,
+    /// Optional description of the configuration file.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Reserved lifecycle hooks section.
+///
+/// Lifecycle hooks are deferred in schema v1. Declaring any hook script is
+/// explicitly rejected during manifest validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
+    #[serde(default)]
+    pub pre_install: Option<String>,
+    #[serde(default)]
+    pub post_install: Option<String>,
+    #[serde(default)]
+    pub pre_upgrade: Option<String>,
+    #[serde(default)]
+    pub post_upgrade: Option<String>,
+    #[serde(default)]
+    pub pre_remove: Option<String>,
+    #[serde(default)]
+    pub post_remove: Option<String>,
+}
+
+impl Hooks {
+    /// Returns `true` if any lifecycle hook field is set.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.pre_install.is_some()
+            || self.post_install.is_some()
+            || self.pre_upgrade.is_some()
+            || self.post_upgrade.is_some()
+            || self.pre_remove.is_some()
+            || self.post_remove.is_some()
+    }
+}
+
+impl Manifest {
+    /// Parse and validate a manifest from TOML text.
+    ///
+    /// # Errors
+    /// Returns an error if the TOML is malformed, contains unsupported hooks,
+    /// or fails schema validation.
+    pub fn parse(input: &str) -> Result<Self> {
+        let manifest: Self =
+            toml::from_str(input).map_err(|e| Error::ManifestParse(e.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Parse and validate a manifest from UTF-8 bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes are not valid UTF-8, the TOML is malformed,
+    /// or validation fails.
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| Error::ManifestParse(format!("manifest is not valid UTF-8: {e}")))?;
+        Self::parse(text)
+    }
+
+    /// Validate all fields of this manifest.
+    ///
+    /// # Errors
+    /// Returns [`Error::ManifestValidation`] or [`Error::UnsupportedFeature`]
+    /// if any invariant is violated.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA_VERSION {
+            return Err(Error::ManifestValidation(format!(
+                "unsupported schema {} (expected {SCHEMA_VERSION})",
+                self.schema
+            )));
+        }
+
+        validate_package_id(&self.package.id)?;
+
+        if self.package.name.trim().is_empty() {
+            return Err(Error::ManifestValidation("package name is empty".into()));
+        }
+
+        Version::parse(&self.package.version).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "invalid SemVer version '{}': {e}",
+                self.package.version
+            ))
+        })?;
+
+        self.validate_metadata()?;
+        self.validate_dependencies()?;
+        self.validate_config_files()?;
+
+        if let Some(hooks) = &self.hooks {
+            if hooks.has_any() {
+                return Err(Error::UnsupportedFeature(
+                    "lifecycle hooks are deferred and unsupported in schema v1".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_metadata(&self) -> Result<()> {
+        if let Some(category) = &self.package.category {
+            if category.trim().is_empty() {
+                return Err(Error::ManifestValidation(
+                    "package category cannot be empty".into(),
+                ));
+            }
+            if category.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(Error::ManifestValidation(
+                    "package category contains control characters".into(),
+                ));
+            }
+        }
+
+        let mut seen_tags = HashSet::new();
+        for tag in &self.package.tags {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                return Err(Error::ManifestValidation(
+                    "package tag cannot be empty".into(),
+                ));
+            }
+            if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(Error::ManifestValidation(format!(
+                    "package tag contains control characters: {tag:?}"
+                )));
+            }
+            if !seen_tags.insert(trimmed.to_ascii_lowercase()) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate package tag: {tag}"
+                )));
+            }
+        }
+
+        if let Some(abi) = &self.package.abi {
+            validate_non_empty_token(abi, "package abi")?;
+        }
+        if let Some(abi_version) = &self.compatibility.abi_version {
+            validate_non_empty_token(abi_version, "compatibility abi_version")?;
+        }
+
+        let mut seen_archs = HashSet::new();
+        for arch in &self.compatibility.architectures {
+            if !seen_archs.insert(*arch) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate architecture: {arch}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_dependencies(&self) -> Result<()> {
+        let mut seen_deps = HashSet::new();
+        for dep in &self.dependencies {
+            validate_package_id(&dep.id)?;
+            if dep.id == self.package.id {
+                return Err(Error::ManifestValidation(format!(
+                    "package cannot depend on itself: {}",
+                    dep.id
+                )));
+            }
+            if !seen_deps.insert(dep.id.as_str()) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate dependency: {}",
+                    dep.id
+                )));
+            }
+            if let Some(ver_req) = &dep.version {
+                VersionReq::parse(ver_req).map_err(|e| {
+                    Error::ManifestValidation(format!(
+                        "invalid version requirement '{ver_req}' for dependency '{}': {e}",
+                        dep.id
+                    ))
+                })?;
+            }
+            if let Some(abi) = &dep.abi {
+                validate_non_empty_token(abi, "dependency abi")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_config_files(&self) -> Result<()> {
+        let mut seen_configs = HashSet::new();
+        for cfg in &self.config_files {
+            let normalized = validate_and_normalize_path(&cfg.path).map_err(|e| {
+                Error::ManifestValidation(format!("invalid config_files path '{}': {e}", cfg.path))
+            })?;
+            if normalized.ends_with('/') {
+                return Err(Error::ManifestValidation(format!(
+                    "config_files path must reference a file, not a directory: {}",
+                    cfg.path
+                )));
+            }
+            if !seen_configs.insert(normalized) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate config_files path: {}",
+                    cfg.path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the parsed `SemVer` version for this package.
+    ///
+    /// # Errors
+    /// Returns [`Error::ManifestValidation`] if `package.version` is not valid `SemVer`.
+    pub fn parsed_version(&self) -> Result<Version> {
+        Version::parse(&self.package.version).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "invalid SemVer version '{}': {e}",
+                self.package.version
+            ))
+        })
+    }
+
+    /// Validate and serialize this manifest to canonical TOML text.
+    ///
+    /// # Errors
+    /// Returns an error if validation or TOML serialization fails.
+    pub fn to_toml_string(&self) -> Result<String> {
+        self.validate()?;
+        toml::to_string_pretty(self).map_err(|e| Error::ManifestParse(e.to_string()))
+    }
+}
+
+/// Validate a reverse-DNS package identifier.
+///
+/// Rules:
+/// - length between 3 and 255 bytes
+/// - contains at least one `.`
+/// - only lowercase ASCII letters, digits, `.`, `-`, `_`
+/// - no leading/trailing `.` and no consecutive `..`
+///
+/// # Errors
+/// Returns [`Error::ManifestValidation`] if the ID is invalid.
+pub fn validate_package_id(id: &str) -> Result<()> {
+    let valid_chars = id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_');
+    let ok = id.len() >= 3
+        && id.len() <= 255
+        && id.contains('.')
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && valid_chars;
+    if !ok {
+        return Err(Error::ManifestValidation(format!(
+            "invalid package id: {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_token(value: &str, field: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "{field} cannot be empty"
+        )));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::ManifestValidation(format!(
+            "{field} contains control characters"
+        )));
+    }
+    Ok(())
+}

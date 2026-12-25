@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use depot_format::{Architecture, Error, Manifest};
+
+#[test]
+fn parses_minimal_manifest() {
+    let m = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.package.id, "org.example.app");
+    assert_eq!(m.parsed_version().unwrap().major, 1);
+    assert_eq!(m.dependencies, []);
+    assert_eq!(m.config_files, []);
+}
+
+#[test]
+fn parses_full_manifest_and_round_trips() {
+    let m = Manifest::parse(
+        r#"
+schema = 1
+
+[package]
+id = "org.depot.example-app"
+name = "Example App"
+version = "1.2.3-beta.1"
+description = "Sample Depot package"
+license = "Apache-2.0"
+category = "utilities"
+tags = ["cli", "productivity", "tools"]
+homepage = "https://github.com/entropiee12/depot-format"
+authors = ["Depot Contributors"]
+abi = "depot-abi-1"
+
+[compatibility]
+android_min = 34
+architectures = ["arm64", "x86_64"]
+root_required = false
+abi_version = "1.0"
+
+[[dependencies]]
+id = "org.depot.libdepot"
+version = "^1.0.0"
+abi = "libdepot-1"
+
+[[dependencies]]
+id = "org.depot.optional-helper"
+version = ">=0.2.0, <1.0.0"
+optional = true
+reason = "Adds optional shell integration"
+
+[[config_files]]
+path = "etc/example.toml"
+description = "Main configuration file"
+
+[[config_files]]
+path = "etc/cache.conf"
+preserve = false
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(m.package.category.as_deref(), Some("utilities"));
+    assert_eq!(m.package.tags.len(), 3);
+    assert_eq!(
+        m.compatibility.architectures,
+        vec![Architecture::Arm64, Architecture::X86_64]
+    );
+    assert!(!m.dependencies[0].optional);
+    assert!(m.dependencies[1].optional);
+    // config_files preserve defaults to true
+    assert!(m.config_files[0].preserve);
+    assert!(!m.config_files[1].preserve);
+
+    let toml_out = m.to_toml_string().unwrap();
+    let reparsed = Manifest::parse(&toml_out).unwrap();
+    assert_eq!(m, reparsed);
+}
+
+#[test]
+fn rejects_bad_id() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "BAD ID"
+name = "x"
+version = "1.0.0"
+description = "d"
+"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("invalid package id"));
+}
+
+#[test]
+fn rejects_wrong_schema() {
+    let err = Manifest::parse(
+        "schema = 2\n[package]\nid=\"a.b\"\nname=\"n\"\nversion=\"1.0.0\"\ndescription=\"d\"\n",
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("unsupported schema"));
+}
+
+#[test]
+fn rejects_invalid_semver() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "not-semver"
+description = "d"
+"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("SemVer"));
+}
+
+#[test]
+fn rejects_unsupported_architecture() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[compatibility]
+architectures = ["mips64"]
+"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::ManifestParse(_)));
+}
+
+#[test]
+fn accepts_aarch64_alias_canonicalizes_to_arm64() {
+    let m = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[compatibility]
+architectures = ["aarch64"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.compatibility.architectures, vec![Architecture::Arm64]);
+    assert_eq!(m.compatibility.architectures[0].as_str(), "arm64");
+}
+
+#[test]
+fn rejects_lifecycle_hooks() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[hooks]
+post_install = "scripts/post.sh"
+"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::UnsupportedFeature(_)), "{err}");
+}
+
+#[test]
+fn allows_empty_hooks_table() {
+    let m = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[hooks]
+"#,
+    )
+    .unwrap();
+    assert!(!m.hooks.unwrap().has_any());
+}
+
+#[test]
+fn rejects_duplicate_tags_and_deps_and_configs() {
+    let dup_tags = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+tags = ["Net", "net"]
+"#,
+    );
+    assert!(dup_tags.is_err());
+
+    let self_dep = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[dependencies]]
+id = "org.example.app"
+"#,
+    );
+    assert!(self_dep.is_err());
+
+    let dup_cfg = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[config_files]]
+path = "./etc/app.conf"
+
+[[config_files]]
+path = "etc/app.conf"
+"#,
+    );
+    assert!(dup_cfg.is_err());
+}
+
+#[test]
+fn rejects_bad_dependency_version_req() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[dependencies]]
+id = "org.example.lib"
+version = "not-a-req!!!"
+"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("version requirement"));
+}
+
+#[test]
+fn rejects_traversal_in_config_files() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[config_files]]
+path = "../outside.conf"
+"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("config_files"));
+}
