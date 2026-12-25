@@ -21,5 +21,6 @@ pub use archive::{
 pub use digest::Sha256Digest;
 pub use error::{Error, Result};
 pub use manifest::{
-    Architecture, Compatibility, ConfigFile, Dependency, Hooks, Manifest, Package, SCHEMA_VERSION,
+    Architecture, Compatibility, ConfigFile, Dependency, Hooks, Manifest, Package, PackageRelation,
+    SCHEMA_VERSION,
 };

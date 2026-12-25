@@ -27,9 +27,43 @@ impl Architecture {
     /// Canonical string representation used in `depot.toml` and indexes.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        self.dpk_arch()
+    }
+
+    /// Canonical `.dpk` manifest architecture name (`"arm64"` or `"x86_64"`).
+    #[must_use]
+    pub const fn dpk_arch(self) -> &'static str {
         match self {
             Self::Arm64 => "arm64",
             Self::X86_64 => "x86_64",
+        }
+    }
+
+    /// Canonical Android NDK/APK ABI name (`"arm64-v8a"` or `"x86_64"`).
+    #[must_use]
+    pub const fn android_abi(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64-v8a",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    /// Canonical Rust Android target triple (`"aarch64-linux-android"` or `"x86_64-linux-android"`).
+    #[must_use]
+    pub const fn rust_android_target(self) -> &'static str {
+        match self {
+            Self::Arm64 => "aarch64-linux-android",
+            Self::X86_64 => "x86_64-linux-android",
+        }
+    }
+
+    /// Parse any supported Depot, Android ABI, or Rust Android target identifier.
+    #[must_use]
+    pub fn from_any_abi(value: &str) -> Option<Self> {
+        match value.trim() {
+            "arm64" | "aarch64" | "arm64-v8a" | "aarch64-linux-android" => Some(Self::Arm64),
+            "x86_64" | "x86_64-linux-android" => Some(Self::X86_64),
+            _ => None,
         }
     }
 }
@@ -54,6 +88,15 @@ pub struct Manifest {
     /// Runtime dependencies (required and optional).
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
+    /// Virtual package IDs provided by this package.
+    #[serde(default)]
+    pub provides: Vec<String>,
+    /// Packages that conflict with this package.
+    #[serde(default)]
+    pub conflicts: Vec<PackageRelation>,
+    /// Packages replaced/superseded by this package.
+    #[serde(default)]
+    pub replaces: Vec<PackageRelation>,
     /// Package-defined configuration files and preservation policy.
     #[serde(default)]
     pub config_files: Vec<ConfigFile>,
@@ -129,6 +172,20 @@ pub struct Dependency {
     #[serde(default)]
     pub abi: Option<String>,
     /// Optional explanation shown to users (typically for optional dependencies).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A declared conflict or replacement relation against another package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageRelation {
+    /// Reverse-DNS ID of the target package or virtual package.
+    pub id: String,
+    /// Optional `SemVer` version requirement narrowing the relation.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Optional human-readable explanation.
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -237,6 +294,7 @@ impl Manifest {
 
         self.validate_metadata()?;
         self.validate_dependencies()?;
+        self.validate_relations()?;
         self.validate_config_files()?;
 
         if let Some(hooks) = &self.hooks {
@@ -333,6 +391,27 @@ impl Manifest {
         Ok(())
     }
 
+    fn validate_relations(&self) -> Result<()> {
+        let mut seen_provides = HashSet::new();
+        for provided in &self.provides {
+            validate_package_id(provided)?;
+            if provided == &self.package.id {
+                return Err(Error::ManifestValidation(format!(
+                    "package cannot list itself in provides: {provided}"
+                )));
+            }
+            if !seen_provides.insert(provided.as_str()) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate provides entry: {provided}"
+                )));
+            }
+        }
+
+        validate_relation_list(&self.package.id, &self.conflicts, "conflicts")?;
+        validate_relation_list(&self.package.id, &self.replaces, "replaces")?;
+        Ok(())
+    }
+
     fn validate_config_files(&self) -> Result<()> {
         let mut seen_configs = HashSet::new();
         for cfg in &self.config_files {
@@ -403,6 +482,34 @@ pub fn validate_package_id(id: &str) -> Result<()> {
         return Err(Error::ManifestValidation(format!(
             "invalid package id: {id}"
         )));
+    }
+    Ok(())
+}
+
+fn validate_relation_list(self_id: &str, relations: &[PackageRelation], field: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for rel in relations {
+        validate_package_id(&rel.id)?;
+        if rel.id == self_id {
+            return Err(Error::ManifestValidation(format!(
+                "package cannot list itself in {field}: {}",
+                rel.id
+            )));
+        }
+        if !seen.insert(rel.id.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "duplicate {field} entry: {}",
+                rel.id
+            )));
+        }
+        if let Some(ver_req) = &rel.version {
+            VersionReq::parse(ver_req).map_err(|e| {
+                Error::ManifestValidation(format!(
+                    "invalid version requirement '{ver_req}' in {field} for '{}': {e}",
+                    rel.id
+                ))
+            })?;
+        }
     }
     Ok(())
 }

@@ -288,3 +288,132 @@ path = "../outside.conf"
     .unwrap_err();
     assert!(format!("{err}").contains("config_files"));
 }
+
+#[test]
+fn architecture_abi_mapping_helpers() {
+    assert_eq!(Architecture::Arm64.dpk_arch(), "arm64");
+    assert_eq!(Architecture::Arm64.android_abi(), "arm64-v8a");
+    assert_eq!(
+        Architecture::Arm64.rust_android_target(),
+        "aarch64-linux-android"
+    );
+
+    assert_eq!(Architecture::X86_64.dpk_arch(), "x86_64");
+    assert_eq!(Architecture::X86_64.android_abi(), "x86_64");
+    assert_eq!(
+        Architecture::X86_64.rust_android_target(),
+        "x86_64-linux-android"
+    );
+
+    for alias in ["arm64", "aarch64", "arm64-v8a", "aarch64-linux-android"] {
+        assert_eq!(Architecture::from_any_abi(alias), Some(Architecture::Arm64));
+    }
+    for alias in ["x86_64", "x86_64-linux-android"] {
+        assert_eq!(
+            Architecture::from_any_abi(alias),
+            Some(Architecture::X86_64)
+        );
+    }
+    assert_eq!(Architecture::from_any_abi("armeabi-v7a"), None);
+    assert_eq!(Architecture::from_any_abi("mips64"), None);
+}
+
+#[test]
+fn parses_and_validates_provides_conflicts_replaces() {
+    let m = Manifest::parse(
+        r#"
+schema = 1
+provides = ["org.example.virtual-shell"]
+
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[conflicts]]
+id = "org.example.old-app"
+version = "<2.0.0"
+reason = "Incompatible config layout"
+
+[[replaces]]
+id = "org.example.legacy-app"
+version = "^1.0.0"
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.provides, vec!["org.example.virtual-shell"]);
+    assert_eq!(m.conflicts.len(), 1);
+    assert_eq!(m.conflicts[0].id, "org.example.old-app");
+    assert_eq!(m.replaces.len(), 1);
+    assert_eq!(m.replaces[0].id, "org.example.legacy-app");
+
+    // Self-provide rejected
+    assert!(Manifest::parse(
+        r#"
+schema = 1
+provides = ["org.example.app"]
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+"#
+    )
+    .is_err());
+
+    // Duplicate conflicts rejected
+    assert!(Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+[[conflicts]]
+id = "org.example.other"
+[[conflicts]]
+id = "org.example.other"
+"#
+    )
+    .is_err());
+
+    // Invalid replaces version requirement rejected
+    assert!(Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+[[replaces]]
+id = "org.example.other"
+version = "not-a-req!!!"
+"#
+    )
+    .is_err());
+}
+
+#[test]
+fn rejects_duplicate_config_files_with_repeated_slashes() {
+    let err = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+
+[[config_files]]
+path = "etc/app.conf"
+
+[[config_files]]
+path = "etc//./app.conf"
+"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("duplicate config_files"));
+}

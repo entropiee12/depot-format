@@ -267,3 +267,29 @@ fn reads_manifest_bytes() {
     build_from_entries(&entries, &mut dpk, DEFAULT_ZSTD_LEVEL).unwrap();
     assert_eq!(read_manifest_bytes(&dpk[..]).unwrap(), VALID_MANIFEST);
 }
+
+#[test]
+fn build_from_dir_is_byte_identical_across_directories() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    // Create files in opposite order across two distinct directories.
+    fs::create_dir_all(dir_a.path().join("payload")).unwrap();
+    fs::write(dir_a.path().join("payload/z.txt"), b"zeta").unwrap();
+    fs::write(dir_a.path().join("payload/a.txt"), b"alpha").unwrap();
+    fs::write(dir_a.path().join("depot.toml"), VALID_MANIFEST).unwrap();
+
+    fs::write(dir_b.path().join("depot.toml"), VALID_MANIFEST).unwrap();
+    fs::create_dir_all(dir_b.path().join("payload")).unwrap();
+    fs::write(dir_b.path().join("payload/a.txt"), b"alpha").unwrap();
+    fs::write(dir_b.path().join("payload/z.txt"), b"zeta").unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let dpk_a = out.path().join("a.dpk");
+    let dpk_b = out.path().join("b.dpk");
+    let hash_a = build_from_dir(dir_a.path(), &dpk_a, DEFAULT_ZSTD_LEVEL).unwrap();
+    let hash_b = build_from_dir(dir_b.path(), &dpk_b, DEFAULT_ZSTD_LEVEL).unwrap();
+
+    assert_eq!(hash_a, hash_b);
+    assert_eq!(fs::read(&dpk_a).unwrap(), fs::read(&dpk_b).unwrap());
+}
