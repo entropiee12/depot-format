@@ -417,3 +417,108 @@ path = "etc//./app.conf"
     .unwrap_err();
     assert!(format!("{err}").contains("duplicate config_files"));
 }
+
+#[test]
+fn rejects_manifest_edge_cases_and_accepts_semver_build_metadata() {
+    // Valid SemVer with prerelease + build metadata
+    let m = Manifest::parse(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "2.1.0-alpha.3+build.42"
+description = "d"
+"#,
+    )
+    .unwrap();
+    assert_eq!(m.parsed_version().unwrap().build.as_str(), "build.42");
+
+    // Package ID edge cases: leading dot, trailing dot, consecutive dots, too short
+    for bad_id in [".org.app", "org.app.", "org..app", "ab"] {
+        let input = format!(
+            "schema = 1\n[package]\nid = \"{bad_id}\"\nname = \"n\"\nversion = \"1.0.0\"\ndescription = \"d\"\n"
+        );
+        assert!(
+            Manifest::parse(&input).is_err(),
+            "expected {bad_id} rejected"
+        );
+    }
+
+    // Whitespace-only ABI and control characters in category/tags
+    for bad_manifest in [
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+abi = "   "
+"#,
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+category = "tools\u0007"
+"#,
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+tags = ["ok", "   "]
+"#,
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+[compatibility]
+architectures = ["arm64", "arm64"]
+"#,
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+[[dependencies]]
+id = "org.example.lib"
+[[dependencies]]
+id = "org.example.lib"
+"#,
+        r#"
+schema = 1
+provides = ["org.example.virt", "org.example.virt"]
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+"#,
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+[[conflicts]]
+id = "org.example.app"
+"#,
+    ] {
+        assert!(
+            Manifest::parse(bad_manifest).is_err(),
+            "expected manifest rejected:\n{bad_manifest}"
+        );
+    }
+}

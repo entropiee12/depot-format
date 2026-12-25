@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# cargo-deny configuration for depot-format.
+# This crate is Apache-2.0 and must only depend on permissive-licensed crates.
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

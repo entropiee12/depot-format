@@ -293,3 +293,159 @@ fn build_from_dir_is_byte_identical_across_directories() {
     assert_eq!(hash_a, hash_b);
     assert_eq!(fs::read(&dpk_a).unwrap(), fs::read(&dpk_b).unwrap());
 }
+
+#[test]
+fn rejects_truncated_zstd_frame() {
+    let entries = vec![
+        ArchiveEntry::file("depot.toml", VALID_MANIFEST.to_vec(), false),
+        ArchiveEntry::file("payload/data.bin", vec![0x42u8; 4096], false),
+    ];
+    let mut dpk = Vec::new();
+    build_from_entries(&entries, &mut dpk, DEFAULT_ZSTD_LEVEL).unwrap();
+    let truncated = &dpk[..dpk.len() / 2];
+
+    assert!(inspect(truncated, Limits::default()).is_err());
+    assert!(inspect_and_read_manifest(truncated, Limits::default()).is_err());
+    let dest = tempfile::tempdir().unwrap();
+    assert!(extract_to_dir(truncated, dest.path(), Limits::default()).is_err());
+}
+
+#[test]
+fn rejects_huge_entry_count() {
+    let mut tar_bytes = Vec::new();
+    for i in 0..105 {
+        append_raw_entry(
+            &mut tar_bytes,
+            format!("f{i:03}.txt").as_bytes(),
+            b"x",
+            b'0',
+            0o644,
+        );
+    }
+    let compressed = finish_tar(tar_bytes);
+    let err = inspect(
+        &compressed[..],
+        Limits {
+            max_entries: 100,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded("too many entries")));
+}
+
+#[test]
+fn rejects_char_and_block_device_entries() {
+    for typeflag in *b"34" {
+        let mut tar_bytes = Vec::new();
+        append_raw_entry(&mut tar_bytes, b"dev/null", b"", typeflag, 0o644);
+        let compressed = finish_tar(tar_bytes);
+        let err = inspect(&compressed[..], Limits::default()).unwrap_err();
+        assert!(format!("{err}").contains("unsupported entry type"), "{err}");
+    }
+}
+
+#[test]
+fn rejects_directory_with_nonzero_size() {
+    let mut tar_bytes = Vec::new();
+    append_raw_entry(&mut tar_bytes, b"dir", b"unexpected", b'5', 0o755);
+    let compressed = finish_tar(tar_bytes);
+    let err = inspect(&compressed[..], Limits::default()).unwrap_err();
+    assert!(format!("{err}").contains("non-zero size"), "{err}");
+}
+
+#[test]
+fn rejects_tricky_paths_and_accepts_clean_unicode() {
+    for bad in [
+        "\\evil.txt",
+        "dir\\file.txt",
+        "bad\x01name",
+        "bad\x7fname",
+        ".",
+        "",
+    ] {
+        assert!(
+            depot_format::archive::validate_and_normalize_path(bad).is_err(),
+            "expected path {bad:?} to be rejected"
+        );
+    }
+
+    let unicode_path = "payload/Ünicode-日本語-ファイル.txt";
+    let entries = vec![
+        ArchiveEntry::file("depot.toml", VALID_MANIFEST.to_vec(), false),
+        ArchiveEntry::file(unicode_path, b"utf8 ok".to_vec(), false),
+    ];
+    let mut dpk = Vec::new();
+    build_from_entries(&entries, &mut dpk, DEFAULT_ZSTD_LEVEL).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let info = extract_to_dir(&dpk[..], dest.path(), Limits::default()).unwrap();
+    assert!(info.entries.iter().any(|e| e.path == unicode_path));
+    assert_eq!(
+        fs::read(dest.path().join(unicode_path)).unwrap(),
+        b"utf8 ok"
+    );
+}
+
+#[test]
+fn rejects_oversized_manifest() {
+    let mut huge_manifest = VALID_MANIFEST.to_vec();
+    huge_manifest.extend_from_slice(b"\n# ");
+    huge_manifest.resize(2048, b'a');
+    let mut tar_bytes = Vec::new();
+    append_raw_entry(&mut tar_bytes, b"depot.toml", &huge_manifest, b'0', 0o644);
+    let compressed = finish_tar(tar_bytes);
+
+    let err = inspect_and_read_manifest(
+        &compressed[..],
+        Limits {
+            max_manifest_bytes: 512,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded("manifest too large")));
+
+    let dest = tempfile::tempdir().unwrap();
+    let err = extract_to_dir(
+        &compressed[..],
+        dest.path(),
+        Limits {
+            max_manifest_bytes: 512,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded("manifest too large")));
+}
+
+#[test]
+fn decompression_bomb_stress_across_inspect_and_extract() {
+    // 16 MiB zero-filled TAR entry compresses to a tiny Zstandard stream.
+    let mut tar_bytes = Vec::new();
+    append_raw_entry(&mut tar_bytes, b"depot.toml", VALID_MANIFEST, b'0', 0o644);
+    let payload = vec![0u8; 16 * 1024 * 1024];
+    append_raw_entry(&mut tar_bytes, b"payload/zeros.bin", &payload, b'0', 0o644);
+    let bomb = finish_tar(tar_bytes);
+    assert!(bomb.len() < 16 * 1024, "bomb size {}", bomb.len());
+
+    let limits = Limits {
+        max_entries: 100,
+        max_entry_uncompressed: 64 * 1024 * 1024,
+        max_total_uncompressed: 64 * 1024 * 1024,
+        max_decompressed_stream_bytes: 128 * 1024,
+        ..Limits::default()
+    };
+
+    let err_inspect = inspect_and_read_manifest(&bomb[..], limits).unwrap_err();
+    assert!(matches!(
+        err_inspect,
+        Error::LimitExceeded("decompressed stream exceeded limit")
+    ));
+
+    let dest = tempfile::tempdir().unwrap();
+    let err_extract = extract_to_dir(&bomb[..], dest.path(), limits).unwrap_err();
+    assert!(matches!(
+        err_extract,
+        Error::LimitExceeded("decompressed stream exceeded limit")
+    ));
+}
