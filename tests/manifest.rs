@@ -649,3 +649,68 @@ path = "../outside.conf"
     assert_eq!(invalid.package.tags, vec!["a", "b"]);
     assert!(invalid.validate().is_err());
 }
+
+#[test]
+fn rich_metadata_round_trips_normalizes_and_validates() {
+    let raw_a = r#"
+schema = 1
+[package]
+id = "org.example.rich"
+name = "Rich App"
+version = "1.2.0"
+description = "Package with rich metadata"
+icon = "./assets//icon.png"
+screenshots = ["assets/shot2.png", "https://example.org/shot1.png", "./assets//shot2.png"]
+changelog = "  Added dark mode.\nFixed sync retry.  "
+"#;
+
+    let raw_b = r#"
+schema = 1
+[package]
+id = "org.example.rich"
+name = "Rich App"
+version = "1.2.0"
+description = "Package with rich metadata"
+icon = "assets/icon.png"
+screenshots = ["https://example.org/shot1.png", "assets/shot2.png"]
+changelog = "Added dark mode.\nFixed sync retry."
+"#;
+
+    let mut a: Manifest = toml::from_str(raw_a).unwrap();
+    a.normalize();
+    let once = a.clone();
+    a.normalize();
+    assert_eq!(a, once, "rich metadata normalization must be idempotent");
+    a.validate().unwrap();
+
+    let b = Manifest::parse(raw_b).unwrap().normalized();
+    assert_eq!(a.to_toml_string().unwrap(), b.to_toml_string().unwrap());
+    assert_eq!(a.package.icon.as_deref(), Some("assets/icon.png"));
+    assert_eq!(
+        a.package.screenshots,
+        vec![
+            "assets/shot2.png".to_string(),
+            "https://example.org/shot1.png".to_string(),
+        ]
+    );
+    assert_eq!(
+        a.package.changelog.as_deref(),
+        Some("Added dark mode.\nFixed sync retry.")
+    );
+
+    // Reject plaintext http://, path traversal, absolute paths, duplicate screenshots, blank changelog
+    for bad in [
+        "icon = \"http://example.org/icon.png\"",
+        "icon = \"../escape.png\"",
+        "icon = \"/etc/icon.png\"",
+        "icon = \"https://\"",
+        "screenshots = [\"assets/a.png\", \"./assets/a.png\"]",
+        "screenshots = [\"http://example.org/s.png\"]",
+        "changelog = \"   \"",
+    ] {
+        let input = format!(
+            "schema = 1\n[package]\nid = \"org.example.rich\"\nname = \"R\"\nversion = \"1.0.0\"\ndescription = \"d\"\n{bad}\n"
+        );
+        assert!(Manifest::parse(&input).is_err(), "expected rejected: {bad}");
+    }
+}

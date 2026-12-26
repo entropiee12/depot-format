@@ -130,6 +130,15 @@ pub struct Package {
     /// Optional project homepage URL.
     #[serde(default)]
     pub homepage: Option<String>,
+    /// Optional icon asset (safe relative archive path or `https://` URL).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional screenshot assets (safe relative archive paths or `https://` URLs).
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    /// Optional changelog text or relative file path reference.
+    #[serde(default)]
+    pub changelog: Option<String>,
     /// Optional list of authors or maintainers.
     #[serde(default)]
     pub authors: Vec<String>,
@@ -345,6 +354,21 @@ impl Manifest {
         if let Some(abi) = &self.package.abi {
             validate_non_empty_token(abi, "package abi")?;
         }
+        if let Some(icon) = &self.package.icon {
+            validate_asset_ref(icon, "package icon")?;
+        }
+        let mut seen_screenshots = HashSet::new();
+        for shot in &self.package.screenshots {
+            let normalized = validate_asset_ref(shot, "package screenshot")?;
+            if !seen_screenshots.insert(normalized) {
+                return Err(Error::ManifestValidation(format!(
+                    "duplicate package screenshot: {shot}"
+                )));
+            }
+        }
+        if let Some(changelog) = &self.package.changelog {
+            validate_changelog(changelog)?;
+        }
         if let Some(abi_version) = &self.compatibility.abi_version {
             validate_non_empty_token(abi_version, "compatibility abi_version")?;
         }
@@ -485,6 +509,39 @@ impl Manifest {
         tags.retain(|t| seen_tags.insert(t.to_ascii_lowercase()));
         self.package.tags = tags;
 
+        if let Some(icon) = &self.package.icon {
+            let trimmed = icon.trim();
+            if trimmed.contains("://") {
+                self.package.icon = Some(trimmed.to_string());
+            } else if let Ok(norm) = validate_and_normalize_path(trimmed) {
+                self.package.icon = Some(norm);
+            } else {
+                self.package.icon = Some(trimmed.to_string());
+            }
+        }
+
+        let mut shots: Vec<String> = self
+            .package
+            .screenshots
+            .iter()
+            .map(|s| {
+                let trimmed = s.trim();
+                if trimmed.contains("://") {
+                    trimmed.to_string()
+                } else {
+                    validate_and_normalize_path(trimmed).unwrap_or_else(|_| trimmed.to_string())
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        shots.sort();
+        shots.dedup();
+        self.package.screenshots = shots;
+
+        if let Some(changelog) = &self.package.changelog {
+            self.package.changelog = Some(changelog.trim().to_string());
+        }
+
         self.compatibility.architectures.sort();
         self.compatibility.architectures.dedup();
 
@@ -573,6 +630,54 @@ fn validate_relation_list(self_id: &str, relations: &[PackageRelation], field: &
                 ))
             })?;
         }
+    }
+    Ok(())
+}
+
+fn validate_asset_ref(value: &str, field: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "{field} cannot be empty"
+        )));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::ManifestValidation(format!(
+            "{field} contains control characters"
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or_default();
+        if host.is_empty() || host.chars().any(char::is_whitespace) || trimmed.contains('\\') {
+            return Err(Error::ManifestValidation(format!(
+                "invalid HTTPS URL in {field}: {trimmed}"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.contains("://") {
+        return Err(Error::ManifestValidation(format!(
+            "only relative paths or https:// URLs are allowed in {field}: {trimmed}"
+        )));
+    }
+    validate_and_normalize_path(trimmed)
+        .map_err(|e| Error::ManifestValidation(format!("invalid path in {field}: {e}")))
+}
+
+fn validate_changelog(value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(
+            "package changelog cannot be empty".into(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') || b == 0x7f)
+    {
+        return Err(Error::ManifestValidation(
+            "package changelog contains disallowed control characters".into(),
+        ));
     }
     Ok(())
 }
