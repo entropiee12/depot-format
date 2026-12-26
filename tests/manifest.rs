@@ -522,3 +522,130 @@ id = "org.example.app"
         );
     }
 }
+
+#[test]
+fn normalize_is_idempotent_and_deterministic() {
+    let raw_a = r#"
+schema = 1
+provides = ["org.example.z-virt", "org.example.a-virt", "org.example.z-virt"]
+
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+tags = ["zeta", "Alpha", "alpha", "  beta "]
+
+[compatibility]
+architectures = ["x86_64", "arm64", "arm64"]
+
+[[conflicts]]
+id = "org.example.c2"
+version = "<1.0.0"
+
+[[conflicts]]
+id = "org.example.c1"
+
+[[conflicts]]
+id = "org.example.c1"
+
+[[replaces]]
+id = "org.example.r2"
+
+[[replaces]]
+id = "org.example.r1"
+
+[[config_files]]
+path = "etc/z.conf"
+
+[[config_files]]
+path = "./etc//a.conf"
+
+[[config_files]]
+path = "etc/a.conf"
+"#;
+
+    let raw_b = r#"
+schema = 1
+provides = ["org.example.a-virt", "org.example.z-virt"]
+
+[package]
+id = "org.example.app"
+name = "Example"
+version = "1.0.0"
+description = "d"
+tags = ["beta", "Alpha", "zeta"]
+
+[compatibility]
+architectures = ["arm64", "x86_64"]
+
+[[conflicts]]
+id = "org.example.c1"
+
+[[conflicts]]
+id = "org.example.c2"
+version = "<1.0.0"
+
+[[replaces]]
+id = "org.example.r1"
+
+[[replaces]]
+id = "org.example.r2"
+
+[[config_files]]
+path = "etc/a.conf"
+
+[[config_files]]
+path = "etc/z.conf"
+"#;
+
+    let mut a: Manifest = toml::from_str(raw_a).unwrap();
+    a.normalize();
+    let once = a.clone();
+    a.normalize();
+    assert_eq!(a, once, "normalize must be idempotent");
+    a.validate().unwrap();
+
+    let b: Manifest = toml::from_str(raw_b).unwrap();
+    let b = b.normalized();
+    b.validate().unwrap();
+
+    assert_eq!(a.to_toml_string().unwrap(), b.to_toml_string().unwrap());
+    assert_eq!(a.package.tags, vec!["Alpha", "beta", "zeta"]);
+    assert_eq!(
+        a.compatibility.architectures,
+        vec![Architecture::Arm64, Architecture::X86_64]
+    );
+    assert_eq!(a.provides, vec!["org.example.a-virt", "org.example.z-virt"]);
+    assert_eq!(a.conflicts.len(), 2);
+    assert_eq!(a.replaces.len(), 2);
+    assert_eq!(
+        a.config_files
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["etc/a.conf", "etc/z.conf"]
+    );
+}
+
+#[test]
+fn normalize_preserves_validation_failures() {
+    let mut invalid: Manifest = toml::from_str(
+        r#"
+schema = 1
+[package]
+id = "org.example.app"
+name = "Example"
+version = "not-semver"
+description = "d"
+tags = ["b", "a", "a"]
+
+[[config_files]]
+path = "../outside.conf"
+"#,
+    )
+    .unwrap();
+    invalid.normalize();
+    assert_eq!(invalid.package.tags, vec!["a", "b"]);
+    assert!(invalid.validate().is_err());
+}
