@@ -455,6 +455,69 @@ impl Manifest {
         self.validate()?;
         toml::to_string_pretty(self).map_err(|e| Error::ManifestParse(e.to_string()))
     }
+
+    /// Canonically sort and deduplicate repeatable manifest fields in place so
+    /// authored `depot.toml` files round-trip deterministically.
+    ///
+    /// Normalizes:
+    /// - `package.tags` (trimmed, sorted and deduplicated case-insensitively)
+    /// - `compatibility.architectures` (sorted and deduplicated)
+    /// - `provides` (sorted and deduplicated)
+    /// - `conflicts` and `replaces` (sorted by `(id, version, reason)`, deduplicated by `id`)
+    /// - `config_files` (paths normalized when valid, sorted and deduplicated by `path`)
+    ///
+    /// Does **not** bypass validation; call [`Self::validate`] afterwards to
+    /// enforce schema invariants.
+    pub fn normalize(&mut self) {
+        let mut seen_tags = HashSet::new();
+        let mut tags: Vec<String> = self
+            .package
+            .tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        tags.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        tags.retain(|t| seen_tags.insert(t.to_ascii_lowercase()));
+        self.package.tags = tags;
+
+        self.compatibility.architectures.sort();
+        self.compatibility.architectures.dedup();
+
+        self.provides.sort();
+        self.provides.dedup();
+
+        normalize_relations(&mut self.conflicts);
+        normalize_relations(&mut self.replaces);
+
+        for cfg in &mut self.config_files {
+            if let Ok(norm) = validate_and_normalize_path(&cfg.path) {
+                cfg.path = norm;
+            }
+        }
+        self.config_files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.config_files.dedup_by(|a, b| a.path == b.path);
+    }
+
+    /// Consume this manifest, apply [`Self::normalize`], and return the result.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+}
+
+fn normalize_relations(relations: &mut Vec<PackageRelation>) {
+    relations.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    relations.dedup_by(|a, b| a.id == b.id);
 }
 
 /// Validate a reverse-DNS package identifier.
